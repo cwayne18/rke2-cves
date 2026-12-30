@@ -1,0 +1,162 @@
+name: RKE2 Latest-Tag CVE Report
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'rancher/rke2 branch to read the image list from (e.g. master or release-1.36). Latest published tags are still scanned regardless of what this branch pins.'
+        required: false
+        type: string
+        default: 'master'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: reports-commit
+  cancel-in-progress: false
+
+env:
+  # Pin the vexscan version and the dashboard script ref for reproducible runs.
+  # v0.24.2 is the floor for --prefer-vendor suse. SUSE reorganised its CSAF-VEX
+  # feed into year directories on 2026-10-15; every earlier version builds the
+  # old flat path, which now 404s, and a 404 from that feed reads as "SUSE has
+  # no record" -- so severities silently drop to UNKNOWN and fall out of the
+  # CRITICAL/HIGH filter below, producing an empty report for images that do
+  # still carry CVEs. v0.24.0 is affected identically; this was never a v0.24.1
+  # regression, which is why pinning back to v0.24.0 did not help.
+  # See https://github.com/cwayne18/vexscan/issues/45.
+  #
+  # v0.24.7 fixed a false AFFECTED finding on k3s/rke2's own forked
+  # dependencies (e.g. github.com/k3s-io/containerd's "v2.3.7-k3s1" tag):
+  # plain semver read that build suffix as a prerelease, which sorts below
+  # the release it was cut from, so a fix already landed in the fork still
+  # matched. See https://github.com/cwayne18/vexscan/pull/53.
+  #
+  # v0.24.8 fixes the same bug for the case v0.24.7 missed: containerd ships
+  # in rke2-runtime as its own binary, not as a dependency, so the forked
+  # tag lands as that binary's own main-module version -- a different code
+  # path v0.24.7's fix didn't reach. See
+  # https://github.com/cwayne18/vexscan/pull/54.
+  VEXSCAN_VERSION: v0.24.8
+  VEXSCAN_DASHBOARD_REF: main
+  VEXHUB: https://github.com/rancher/vexhub
+  PREFER_VENDOR: suse
+  # Report only CRITICAL/HIGH findings that have a published fix.
+  SEVERITY: CRITICAL,HIGH
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+
+      - name: Install vexscan
+        run: |
+          go install "github.com/cwayne18/vexscan@${VEXSCAN_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Install govulncheck
+        # Enables vexscan's govulncheck symbol-reachability check (otherwise skipped).
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+
+      - name: Verify vexscan
+        run: vexscan --version || true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install PyYAML and helm
+        uses: azure/setup-helm@v4
+      - run: pip install pyyaml
+
+      - name: Fetch vexscan-dashboard.py
+        run: |
+          curl -fsSL \
+            "https://raw.githubusercontent.com/cwayne18/vexscan/${VEXSCAN_DASHBOARD_REF}/contrib/vexscan-dashboard.py" \
+            -o vexscan-dashboard.py
+          chmod +x vexscan-dashboard.py
+
+      - name: Run scan.sh
+        env:
+          # check-latest-tags resolves each image's build repo's latest tag
+          # via the GitHub API; this is the PRIMARY tag source for this repo
+          # (not a side check), so it must be authenticated to avoid the
+          # 60/hour anonymous rate limit against a fleet of ~40+ images.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash scan.sh "${{ inputs.branch || 'master' }}" \
+            --prime \
+            --vexhub "$VEXHUB" \
+            --prefer-vendor "$PREFER_VENDOR" \
+            --severity "$SEVERITY" \
+            --fixed-only \
+            --output scan.json
+
+      - name: Determine scan id
+        id: scanid
+        run: |
+          BASE="scan-$(date +%Y%m%d)"
+          N=1
+          while [ -f "reports/${BASE}-${N}.json" ]; do
+            N=$((N + 1))
+          done
+          echo "id=${BASE}-${N}" >> "$GITHUB_OUTPUT"
+
+      - name: Render HTML dashboard and index
+        run: |
+          SCAN_ID="${{ steps.scanid.outputs.id }}"
+          mkdir -p reports/html
+          mv scan.json "reports/${SCAN_ID}.json"
+          python3 vexscan-dashboard.py "reports/${SCAN_ID}.json" -o "reports/html/${SCAN_ID}/"
+          python3 .github/scripts/generate_index.py reports/html
+
+      - name: Upload HTML report as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rke2-cves-report-${{ github.run_number }}
+          path: reports/html/${{ steps.scanid.outputs.id }}
+          if-no-files-found: error
+
+      - name: Commit and push report + HTML
+        run: |
+          SCAN_ID="${{ steps.scanid.outputs.id }}"
+          BRANCH="${{ github.ref_name }}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          for attempt in 1 2 3; do
+            # Regenerate the index from the current tree (post-rebase on retries).
+            python3 .github/scripts/generate_index.py reports/html
+
+            git add "reports/${SCAN_ID}.json" "reports/html/${SCAN_ID}" reports/html/index.html
+            if git diff --cached --quiet; then
+              echo "No changes to commit"
+              exit 0
+            fi
+
+            git commit -m "chore: add vexscan report and HTML for ${SCAN_ID}"
+
+            git fetch origin "$BRANCH"
+            if git push origin HEAD:"$BRANCH"; then
+              exit 0
+            fi
+
+            echo "Push failed (attempt $attempt/3), retrying..."
+            git reset --soft HEAD~1
+            git pull --rebase origin "$BRANCH"
+          done
+
+          echo "Failed to push report and HTML after 3 attempts"
+          exit 1
