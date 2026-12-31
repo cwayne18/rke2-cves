@@ -49,11 +49,27 @@ machinery almost entirely unchanged; the only structural difference is
      scanned tag (and resolution status) for every image, for transparency.
 - **`.github/workflows/scan-report.yml`** runs the scan daily (and on
   demand), renders each run into `reports/html/<scan-id>/` with
-  `vexscan-dashboard.py`, rebuilds the landing page, and commits the results.
+  `vexscan-dashboard.py`, records its metrics into `reports/scan_metrics.db`,
+  rebuilds the landing page, and commits the results.
+- **`reports/scan_metrics.db`** is a small sqlite database (two tables,
+  `scan_metrics` and `scan_cves`) that `.github/scripts/update_metrics_db.py`
+  appends to after every run: one aggregate row per scan (severity counts,
+  affected/vexed/undetermined totals, images-newer-than-pin, unresolved
+  tags) plus one row per `affected`/`vexed`/`undetermined` CVE finding
+  (`ruled-out` findings carry no signal and are skipped). It's what lets the
+  landing page show trends across runs instead of only the latest one.
 - **`.github/scripts/generate_index.py`** builds `reports/html/index.html`,
-  the landing page listing every run, including a badge (and the specific
+  the landing page. It opens `reports/scan_metrics.db` (if present) to
+  render a "CVE statistics" section -- a severity breakdown, trend charts
+  for Critical/High counts and images newer than their pin over the last 30
+  runs, and a table of the current top CVEs by affected image count --
+  above the existing per-run cards, each with a badge (and the specific
   images and tag changes behind it) for any run where an image was scanned
   at a tag newer than the one the source ref currently pins.
+- **`.github/scripts/_findings.py`** centralizes the finding-classification
+  logic (severity bucket, display severity, CVE id, package name) shared by
+  `generate_index.py` and `update_metrics_db.py`, so the landing page and
+  the metrics database never disagree about how a finding is categorized.
 - **`.github/workflows/deploy-pages.yml`** publishes `reports/html/` to
   GitHub Pages.
 - **`gen-rke2-vexscan`** builds a *fleet list* for a branch -- the image list

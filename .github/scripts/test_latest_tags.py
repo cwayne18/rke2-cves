@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -13,6 +14,11 @@ spec = importlib.util.spec_from_file_location(
     "generate_index", ROOT / ".github/scripts/generate_index.py")
 index = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(index)
+
+metrics_spec = importlib.util.spec_from_file_location(
+    "update_metrics_db", ROOT / ".github/scripts/update_metrics_db.py")
+metrics_db = importlib.util.module_from_spec(metrics_spec)
+metrics_spec.loader.exec_module(metrics_db)
 
 
 def _extract_python_block(script_text, marker):
@@ -253,6 +259,170 @@ class RenderCardTests(unittest.TestCase):
         })
         self.assertNotIn("newer than", card)
         self.assertIn("badge-clear", card)
+
+
+def _sample_scan_doc():
+    """A tiny but representative scan JSON: one affected (HIGH), one vexed
+    (suppressed), one undetermined, one ruled-out finding, across two
+    images, plus a component_versions block with one NEEDS_UPDATE image."""
+    return {
+        "targets": 2,
+        "results": [
+            {
+                "target": "registry.rancher.com/rancher/hardened-calico:v1",
+                "findings": [
+                    {
+                        "cve": "CVE-2026-1", "severity": "HIGH",
+                        "package": "golang.org/x/net", "fixed_version": "0.64.0",
+                        "status": "linked",
+                    },
+                    {
+                        "cve": "CVE-2026-2", "severity": "CRITICAL",
+                        "package": "foo", "fixed_version": "1.2.3",
+                        "status": "linked",
+                        "vex": {"status": "not_affected"},
+                    },
+                    {
+                        "cve": "CVE-2026-3", "severity": "MEDIUM",
+                        "package": "bar", "status": "unknown",
+                    },
+                    {
+                        "cve": "CVE-2026-4", "severity": "LOW",
+                        "package": "baz", "status": "not_present",
+                    },
+                ],
+            },
+            {
+                "target": "registry.rancher.com/rancher/hardened-flannel:v2",
+                "findings": [
+                    {
+                        "cve": "CVE-2026-1", "severity": "HIGH",
+                        "package": "golang.org/x/net", "fixed_version": "0.64.0",
+                        "status": "linked",
+                    },
+                ],
+            },
+        ],
+        "component_versions": {
+            "branch": "master",
+            "checked_at": "2026-12-30T06:00:00Z",
+            "summary": {"total": 2, "resolved": 1, "unresolved": 1},
+            "components": [
+                {"image_name": "hardened-calico", "status": "NEEDS_UPDATE"},
+                {"image_name": "hardened-flannel", "status": "UNKNOWN"},
+            ],
+        },
+    }
+
+
+class UpdateMetricsDbTests(unittest.TestCase):
+    """update_metrics_db.py: only affected/vexed/undetermined findings are
+    recorded, bucketed into the right severity columns, and component
+    NEEDS_UPDATE images feed newer_than_pin -- all read back from a real
+    sqlite file, matching how generate_index.py will later query it."""
+
+    def _write_doc_and_update(self, doc, scan_id="scan-20261230-1"):
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        scan_json = directory / "scan.json"
+        scan_json.write_text(json.dumps(doc))
+        db_path = directory / "reports" / "scan_metrics.db"
+        metrics, cve_row_count = metrics_db.update_db(str(db_path), str(scan_json), scan_id)
+        return db_path, metrics, cve_row_count
+
+    def test_build_rows_counts_and_buckets(self):
+        metrics, cve_rows = metrics_db.build_rows(_sample_scan_doc())
+        self.assertEqual(metrics["affected_findings"], 2)  # CVE-2026-1 x2 images
+        self.assertEqual(metrics["vexed_findings"], 1)
+        self.assertEqual(metrics["undetermined_findings"], 1)
+        self.assertEqual(metrics["high_count"], 2)
+        self.assertEqual(metrics["critical_count"], 0)  # the CRITICAL finding was vexed
+        self.assertEqual(metrics["images_with_findings"], 2)
+        self.assertEqual(metrics["newer_than_pin"], 1)
+        self.assertEqual(metrics["unresolved_tags"], 1)
+        # ruled-out (CVE-2026-4) is intentionally dropped.
+        self.assertEqual(len(cve_rows), 4)
+        self.assertNotIn("CVE-2026-4", [r[1] for r in cve_rows])
+
+    def test_update_db_persists_and_is_queryable(self):
+        db_path, metrics, cve_row_count = self._write_doc_and_update(_sample_scan_doc())
+        self.assertEqual(cve_row_count, 4)
+        conn = sqlite3.connect(str(db_path))
+        row = conn.execute(
+            "SELECT critical_count, high_count, newer_than_pin FROM scan_metrics "
+            "WHERE scan_id = ?", ("scan-20261230-1",)).fetchone()
+        self.assertEqual(row, (0, 2, 1))
+        affected_cves = conn.execute(
+            "SELECT cve_id FROM scan_cves WHERE scan_id = ? AND bucket = 'affected'",
+            ("scan-20261230-1",)).fetchall()
+        self.assertEqual(affected_cves, [("CVE-2026-1",), ("CVE-2026-1",)])
+        conn.close()
+
+    def test_rerun_replaces_rather_than_duplicates(self):
+        db_path, _, _ = self._write_doc_and_update(_sample_scan_doc())
+        db_path, _, cve_row_count = self._write_doc_and_update(
+            _sample_scan_doc(), scan_id="scan-20261230-1")
+        self.assertEqual(cve_row_count, 4)
+        conn = sqlite3.connect(str(db_path))
+        total = conn.execute(
+            "SELECT count(*) FROM scan_cves WHERE scan_id = ?",
+            ("scan-20261230-1",)).fetchone()[0]
+        conn.close()
+        self.assertEqual(total, 4)
+
+
+class StatsSectionTests(unittest.TestCase):
+    """generate_index.py's CVE-statistics section, read back from a real
+    sqlite file built the same way update_metrics_db.py builds one."""
+
+    def _seed_db(self, rows):
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        db_path = directory / "scan_metrics.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(metrics_db.SCHEMA)
+        for scan_id, scanned_at, crit, high in rows:
+            conn.execute(
+                """INSERT INTO scan_metrics
+                   (scan_id, scanned_at, branch, total_images, images_with_findings,
+                    affected_findings, vexed_findings, undetermined_findings,
+                    critical_count, high_count, medium_count, low_count,
+                    unknown_count, newer_than_pin, unresolved_tags)
+                   VALUES (?, ?, 'master', 10, 5, ?, 0, 0, ?, ?, 0, 0, 0, 1, 0)""",
+                (scan_id, scanned_at, crit + high, crit, high),
+            )
+        conn.commit()
+        conn.close()
+        return directory
+
+    def test_missing_db_renders_nothing(self):
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        self.assertEqual(index.render_stats_section(str(directory), None), "")
+
+    def test_single_run_has_no_trend_but_has_severity_breakdown(self):
+        directory = self._seed_db([("scan-20261230-1", "2026-12-30T06:00:00Z", 1, 3)])
+        section = index.render_stats_section(str(directory), "scan-20261230-1")
+        self.assertIn("CVE statistics", section)
+        self.assertIn("Need at least two recorded runs", section)
+        self.assertIn('sev-bar-count">3<', section)  # high count
+
+    def test_multi_run_renders_trend_polyline(self):
+        directory = self._seed_db([
+            ("scan-20261228-1", "2026-12-28T06:00:00Z", 0, 2),
+            ("scan-20261229-1", "2026-12-29T06:00:00Z", 1, 3),
+            ("scan-20261230-1", "2026-12-30T06:00:00Z", 0, 4),
+        ])
+        section = index.render_stats_section(str(directory), "scan-20261230-1")
+        self.assertIn("<polyline", section)
+        self.assertIn("Dec 28", section)
+        self.assertIn("Dec 30", section)
+
+    def test_trend_polyline_handles_flat_and_single_values(self):
+        self.assertEqual(index._trend_polyline([], 100, 50), "")
+        # All-equal values must not divide by zero.
+        points = index._trend_polyline([5, 5, 5], 100, 50)
+        self.assertEqual(len(points.split(" ")), 3)
 
 
 if __name__ == "__main__":

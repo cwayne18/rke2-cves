@@ -27,40 +27,19 @@ Standard library only; no network.
 import json
 import os
 import re
+import sqlite3
 import sys
 from datetime import datetime, timezone
 
-# ---------------------------------------------------------------------------
-# Verdict bucketing -- mirrors contrib/vexscan-dashboard.py's bucket_of so the
-# per-run counts on this page agree with the numbers on each run's own index.
-# ---------------------------------------------------------------------------
-
-BUCKET_AFFECTED = "affected"
-BUCKET_VEXED = "vexed"
-BUCKET_UNDETERMINED = "undetermined"
-BUCKET_RULED_OUT = "ruled-out"
-
-EXCULPATORY = ("not_affected", "fixed")
-
-SEVERITY_RANK = {
-    "CRITICAL": 0, "HIGH": 1, "UNKNOWN": 2, "MEDIUM": 3, "LOW": 4, "NONE": 5,
-}
-
-
-def bucket_of(finding):
-    status = finding.get("status", "")
-    if status in ("linked", "reachable"):
-        vex = finding.get("vex") or {}
-        return BUCKET_VEXED if vex.get("status") in EXCULPATORY else BUCKET_AFFECTED
-    if status in ("not_present", "not_in_execute_path"):
-        return BUCKET_RULED_OUT
-    return BUCKET_UNDETERMINED
-
-
-def display_severity(finding):
-    sev = (finding.get("severity") or "").strip()
-    return sev if sev else "UNKNOWN"
-
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _findings import (  # noqa: E402
+    BUCKET_AFFECTED,
+    BUCKET_VEXED,
+    SEVERITY_RANK,
+    bucket_of,
+    display_severity,
+    iter_results,
+)
 
 # ---------------------------------------------------------------------------
 # Styling -- Rancher Dashboard "Modern Light" palette + dark mode.
@@ -203,6 +182,48 @@ h2 .sub-count {
 
 .empty-state { color: var(--muted); font-style: italic; }
 
+/* CVE statistics section (reads reports/scan_metrics.db; see
+   update_metrics_db.py). */
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 16px;
+  margin-bottom: 28px;
+}
+.stats-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px 16px;
+  background: var(--card-bg);
+}
+.stats-card h3 {
+  font-family: 'Poppins', sans-serif;
+  font-size: 13px; font-weight: 600; margin: 0 0 10px;
+  color: var(--muted); text-transform: uppercase; letter-spacing: .03em;
+}
+.sev-bars { display: flex; flex-direction: column; gap: 6px; }
+.sev-bar-row { display: grid; grid-template-columns: 70px 1fr 28px; align-items: center; gap: 8px; }
+.sev-bar-label { font-size: 12px; color: var(--muted); }
+.sev-bar-track { height: 10px; border-radius: 5px; background: var(--box-bg); overflow: hidden; }
+.sev-bar-fill { height: 100%; border-radius: 5px; }
+.sev-bar-fill.sev-critical { background: var(--sev-critical); }
+.sev-bar-fill.sev-high     { background: var(--sev-high); }
+.sev-bar-fill.sev-medium   { background: var(--sev-medium); }
+.sev-bar-fill.sev-low      { background: var(--sev-low); }
+.sev-bar-count { font-size: 12px; font-weight: 600; text-align: right; }
+.trend-chart-wrap { width: 100%; }
+.trend-chart-wrap svg { width: 100%; height: 90px; display: block; }
+.trend-caption { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: 4px; }
+.trend-legend { display: flex; gap: 14px; font-size: 11px; color: var(--muted); margin-top: 6px; }
+.trend-legend span { display: inline-flex; align-items: center; gap: 4px; }
+.trend-legend i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+.cve-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.cve-table th, .cve-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.cve-table th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+.cve-table td.cve-id { font-family: 'Roboto Mono', monospace; }
+.cve-table td.cve-images { color: var(--muted); }
+.stats-empty { color: var(--muted); font-style: italic; font-size: 13px; }
+
 .page-footer {
   margin-top: 44px; padding-top: 16px;
   border-top: 1px solid var(--border);
@@ -294,14 +315,6 @@ def esc(text):
 # ---------------------------------------------------------------------------
 
 
-def _iter_results(doc):
-    if isinstance(doc.get("results"), list):
-        return [r for r in doc["results"] if r]
-    if "findings" in doc:
-        return [doc]
-    return []
-
-
 def summarize_run(json_path):
     """Return a summary dict for a batch JSON, or None."""
     try:
@@ -309,7 +322,7 @@ def summarize_run(json_path):
             doc = json.load(fh)
     except (OSError, ValueError):
         return None
-    results = _iter_results(doc)
+    results = iter_results(doc)
     affected = 0
     vexed = 0
     worst = None
@@ -446,6 +459,211 @@ def _render_newer_detail(newer_images):
     return '<div class="rc-version-detail">%s</div>' % "".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# CVE statistics section -- reads reports/scan_metrics.db (written by
+# update_metrics_db.py after every run) to show real history instead of just
+# a grid of per-run cards. Degrades gracefully (renders nothing) if the
+# database doesn't exist yet, e.g. the very first run before its workflow
+# step has completed, or a local checkout that predates this feature.
+# ---------------------------------------------------------------------------
+
+_TREND_WINDOW_DEFAULT = 30
+METRICS_DB_FILENAME = "scan_metrics.db"
+
+_TREND_COLORS = {
+    "critical": "var(--sev-critical)",
+    "high": "var(--sev-high)",
+    "newer": "var(--link)",
+}
+
+
+def _metrics_db_path(reports_dir):
+    return os.path.join(reports_dir, METRICS_DB_FILENAME)
+
+
+def _load_metrics_history(db_path, limit=_TREND_WINDOW_DEFAULT):
+    """Return up to the `limit` most recent scan_metrics rows, oldest first
+    (the order a trend chart plots left-to-right), or [] if the database
+    doesn't exist or has no rows."""
+    if not os.path.isfile(db_path):
+        return []
+    try:
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM scan_metrics ORDER BY scanned_at DESC, scan_id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        conn.close()
+    except sqlite3.DatabaseError:
+        return []
+    return [dict(r) for r in reversed(rows)]
+
+
+def _load_top_cves(db_path, scan_id, limit=10):
+    """Most commonly affected CVEs in one run: cve id, worst severity seen,
+    and how many distinct images carry it."""
+    if not scan_id or not os.path.isfile(db_path):
+        return []
+    try:
+        conn = sqlite3.connect(db_path)
+        rows = conn.execute(
+            "SELECT cve_id, severity, image FROM scan_cves "
+            "WHERE scan_id = ? AND bucket = 'affected'",
+            (scan_id,),
+        ).fetchall()
+        conn.close()
+    except sqlite3.DatabaseError:
+        return []
+
+    by_cve = {}
+    for cve_id, severity, image in rows:
+        entry = by_cve.setdefault(
+            cve_id, {"cve_id": cve_id, "severity": severity, "images": set()}
+        )
+        entry["images"].add(image)
+        if SEVERITY_RANK.get((severity or "").upper(), 6) < \
+                SEVERITY_RANK.get((entry["severity"] or "").upper(), 6):
+            entry["severity"] = severity
+
+    ranked = sorted(
+        by_cve.values(),
+        key=lambda e: (
+            -len(e["images"]),
+            SEVERITY_RANK.get((e["severity"] or "").upper(), 6),
+            e["cve_id"],
+        ),
+    )
+    return ranked[:limit]
+
+
+def _render_severity_counts(latest):
+    if not latest:
+        return '<p class="stats-empty">No scan data recorded yet.</p>'
+    rows = [
+        ("Critical", "sev-critical", latest.get("critical_count") or 0),
+        ("High", "sev-high", latest.get("high_count") or 0),
+        ("Medium", "sev-medium", latest.get("medium_count") or 0),
+        ("Low", "sev-low", latest.get("low_count") or 0),
+    ]
+    total = sum(c for _, _, c in rows) or 1
+    bars = []
+    for label, cls, count in rows:
+        pct = round(100.0 * count / total) if count else 0
+        bars.append(
+            '<div class="sev-bar-row"><span class="sev-bar-label">%s</span>'
+            '<span class="sev-bar-track"><span class="sev-bar-fill %s" '
+            'style="width:%d%%"></span></span>'
+            '<span class="sev-bar-count">%d</span></div>'
+            % (esc(label), cls, max(pct, 2) if count else 0, count)
+        )
+    return '<div class="sev-bars">%s</div>' % "".join(bars)
+
+
+def _format_scanned_at(value):
+    if not value:
+        return ""
+    try:
+        return datetime.strptime(value[:10], "%Y-%m-%d").strftime("%b %d")
+    except ValueError:
+        return value[:10]
+
+
+def _trend_polyline(values, width, height, pad=6):
+    n = len(values)
+    vmax = max(values) if values else 0
+    vmax = vmax or 1
+    step = (width - 2 * pad) / max(n - 1, 1)
+    points = []
+    for i, v in enumerate(values):
+        x = pad + i * step
+        y = height - pad - (v / vmax) * (height - 2 * pad)
+        points.append("%.1f,%.1f" % (x, y))
+    return " ".join(points)
+
+
+def _render_trend_chart(history, series):
+    """series: [(column, color-key, legend-label), ...] plotted as polylines
+    sharing one y-scale, so e.g. Critical and High stay comparable."""
+    if len(history) < 2:
+        return '<p class="stats-empty">Need at least two recorded runs to chart a trend.</p>'
+
+    width, height = 560, 90
+    lines = []
+    for key, color_key, _label in series:
+        values = [h.get(key) or 0 for h in history]
+        color = _TREND_COLORS.get(color_key, "var(--link)")
+        points = _trend_polyline(values, width, height)
+        lines.append(
+            '<polyline fill="none" stroke="%s" stroke-width="2" points="%s" />'
+            % (color, points)
+        )
+    svg = '<svg viewBox="0 0 %d %d" preserveAspectRatio="none">%s</svg>' % (
+        width, height, "".join(lines),
+    )
+    legend = "".join(
+        '<span><i style="background:%s"></i>%s</span>'
+        % (_TREND_COLORS.get(ck, "var(--link)"), esc(label))
+        for _k, ck, label in series
+    )
+    first_date = _format_scanned_at(history[0].get("scanned_at"))
+    last_date = _format_scanned_at(history[-1].get("scanned_at"))
+    return (
+        '<div class="trend-chart-wrap">%s'
+        '<div class="trend-caption"><span>%s</span><span>%s</span></div>'
+        '<div class="trend-legend">%s</div></div>'
+    ) % (svg, esc(first_date), esc(last_date), legend)
+
+
+def _render_top_cves_table(rows):
+    if not rows:
+        return '<p class="stats-empty">No outstanding CVEs in the latest run.</p>'
+    body = []
+    for r in rows:
+        images = sorted(r["images"])
+        shown = ", ".join(images[:2])
+        if len(images) > 2:
+            shown += " +%d more" % (len(images) - 2)
+        body.append(
+            '<tr><td class="cve-id">%s</td><td>%s</td><td>%d</td>'
+            '<td class="cve-images">%s</td></tr>'
+            % (esc(r["cve_id"]), esc(r["severity"] or "UNKNOWN"), len(images), esc(shown))
+        )
+    return (
+        '<table class="cve-table"><thead><tr>'
+        "<th>CVE</th><th>Severity</th><th>Images</th><th>Affected images</th>"
+        "</tr></thead><tbody>%s</tbody></table>" % "".join(body)
+    )
+
+
+def render_stats_section(reports_dir, latest_scan_id, trend_window=_TREND_WINDOW_DEFAULT):
+    db_path = _metrics_db_path(reports_dir)
+    history = _load_metrics_history(db_path, limit=trend_window)
+    if not history:
+        return ""
+
+    latest = history[-1]
+    top_cves = _load_top_cves(db_path, latest_scan_id or latest.get("scan_id"))
+
+    cards = [
+        '<div class="stats-card"><h3>Latest run severity breakdown</h3>%s</div>'
+        % _render_severity_counts(latest),
+        '<div class="stats-card"><h3>Critical/High trend (last %d runs)</h3>%s</div>'
+        % (
+            len(history),
+            _render_trend_chart(
+                history,
+                [("critical_count", "critical", "Critical"), ("high_count", "high", "High")],
+            ),
+        ),
+        '<div class="stats-card"><h3>Images newer than branch pin</h3>%s</div>'
+        % _render_trend_chart(history, [("newer_than_pin", "newer", "Newer than pin")]),
+        '<div class="stats-card"><h3>Most common CVEs right now</h3>%s</div>'
+        % _render_top_cves_table(top_cves),
+    ]
+    return '<h2>CVE statistics</h2><div class="stats-grid">%s</div>' % "".join(cards)
+
+
 def render_section(title, ids, summaries):
     if not ids:
         return ""
@@ -487,6 +705,8 @@ def generate_index(html_dir):
         "each scanned at its own latest published tag rather than whatever tag "
         "rancher/rke2 currently pins. %d runs.</p>" % len(run_ids),
     ]
+    latest_scan_id = run_ids[0] if run_ids else None
+    body.append(render_stats_section(reports_dir, latest_scan_id))
     if run_ids:
         body.append(
             '<div class="filter-bar">'
