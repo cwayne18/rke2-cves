@@ -141,6 +141,48 @@ h2 .sub-count {
 
 .empty-state { color: var(--muted); font-style: italic; }
 
+/* CVE statistics section (reads reports/scan_metrics.db; see
+   update_metrics_db.py). */
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 16px;
+  margin-bottom: 28px;
+}
+.stats-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px 16px;
+  background: var(--card-bg);
+}
+.stats-card h3 {
+  font-family: 'Poppins', sans-serif;
+  font-size: 13px; font-weight: 600; margin: 0 0 10px;
+  color: var(--muted); text-transform: uppercase; letter-spacing: .03em;
+}
+.sev-bars { display: flex; flex-direction: column; gap: 6px; }
+.sev-bar-row { display: grid; grid-template-columns: 70px 1fr 28px; align-items: center; gap: 8px; }
+.sev-bar-label { font-size: 12px; color: var(--muted); }
+.sev-bar-track { height: 10px; border-radius: 5px; background: var(--box-bg); overflow: hidden; }
+.sev-bar-fill { height: 100%; border-radius: 5px; }
+.sev-bar-fill.sev-critical { background: var(--sev-critical); }
+.sev-bar-fill.sev-high     { background: var(--sev-high); }
+.sev-bar-fill.sev-medium   { background: var(--sev-medium); }
+.sev-bar-fill.sev-low      { background: var(--sev-low); }
+.sev-bar-count { font-size: 12px; font-weight: 600; text-align: right; }
+.trend-chart-wrap { width: 100%; }
+.trend-chart-wrap svg { width: 100%; height: 90px; display: block; }
+.trend-caption { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: 4px; }
+.trend-legend { display: flex; gap: 14px; font-size: 11px; color: var(--muted); margin-top: 6px; }
+.trend-legend span { display: inline-flex; align-items: center; gap: 4px; }
+.trend-legend i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+.cve-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.cve-table th, .cve-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.cve-table th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+.cve-table td.cve-id { font-family: 'Roboto Mono', monospace; }
+.cve-table td.cve-images { color: var(--muted); }
+.stats-empty { color: var(--muted); font-style: italic; font-size: 13px; }
+
 .page-footer {
   margin-top: 44px; padding-top: 16px;
   border-top: 1px solid var(--border);
@@ -193,14 +235,16 @@ h2 .sub-count {
 </header>
 <main class="page-content">
 <h1>RKE2 Latest-Tag CVE Reports</h1>
-<p class="page-sub">Daily vexscan triage of the container images RKE2 can ship, each scanned at its own latest published tag rather than whatever tag rancher/rke2 currently pins. 2 runs.</p>
+<p class="page-sub">Daily vexscan triage of the container images RKE2 can ship, each scanned at its own latest published tag rather than whatever tag rancher/rke2 currently pins. 3 runs.</p>
+<h2>CVE statistics</h2><div class="stats-grid"><div class="stats-card"><h3>Latest run severity breakdown</h3><div class="sev-bars"><div class="sev-bar-row"><span class="sev-bar-label">Critical</span><span class="sev-bar-track"><span class="sev-bar-fill sev-critical" style="width:0%"></span></span><span class="sev-bar-count">0</span></div><div class="sev-bar-row"><span class="sev-bar-label">High</span><span class="sev-bar-track"><span class="sev-bar-fill sev-high" style="width:100%"></span></span><span class="sev-bar-count">20</span></div><div class="sev-bar-row"><span class="sev-bar-label">Medium</span><span class="sev-bar-track"><span class="sev-bar-fill sev-medium" style="width:0%"></span></span><span class="sev-bar-count">0</span></div><div class="sev-bar-row"><span class="sev-bar-label">Low</span><span class="sev-bar-track"><span class="sev-bar-fill sev-low" style="width:0%"></span></span><span class="sev-bar-count">0</span></div></div></div><div class="stats-card"><h3>Critical/High trend (last 1 runs)</h3><p class="stats-empty">Need at least two recorded runs to chart a trend.</p></div><div class="stats-card"><h3>Images newer than branch pin</h3><p class="stats-empty">Need at least two recorded runs to chart a trend.</p></div><div class="stats-card"><h3>Most common CVEs right now</h3><table class="cve-table"><thead><tr><th>CVE</th><th>Severity</th><th>Images</th><th>Affected images</th></tr></thead><tbody><tr><td class="cve-id">CVE-2026-97044</td><td>HIGH</td><td>7</td><td class="cve-images">registry.rancher.com/rancher/hardened-calico-operator:v1.44.1-build20261208, registry.rancher.com/rancher/hardened-cluster-autoscaler:v1.11.0-build20261222 +5 more</td></tr><tr><td class="cve-id">CVE-2026-97047</td><td>HIGH</td><td>5</td><td class="cve-images">registry.rancher.com/rancher/hardened-calico-operator:v1.44.1-build20261208, registry.rancher.com/rancher/hardened-cluster-autoscaler:v1.11.0-build20261222 +3 more</td></tr><tr><td class="cve-id">CVE-2025-60876</td><td>HIGH</td><td>1</td><td class="cve-images">registry.rancher.com/rancher/klipper-lb:v0.4.18</td></tr></tbody></table></div></div>
 <div class="filter-bar"><input type="search" placeholder="Filter reports by date, name or type…" oninput="filterReports(this)" aria-label="Filter reports"></div>
-<h2>Scheduled scans<span class="sub-count">2</span></h2><div class="reports-grid">
+<h2>Scheduled scans<span class="sub-count">3</span></h2><div class="reports-grid">
+<a id="scan-20261231-2" class="report-card kind-scheduled" href="scan-20261231-2/index.html" data-search="scan-20261231-2 december 31, 2026 scheduled"><div class="rc-top"><div><div class="rc-name">scan-20261231-2</div><div class="rc-date">December 31, 2026</div></div><span class="rc-arrow">&#8594;</span></div><div class="rc-badges"><span class="badge badge-scheduled">Scheduled</span> <span class="badge badge-affected">20 affected</span> <span class="badge badge-worst-HIGH">HIGH</span> <span class="badge badge-newer" title="Scanned at a tag newer than the one rancher/rke2 master currently references">9 newer than master pin</span> <span class="rc-meta">37 images · 5 vexed</span></div><div class="rc-version-detail"><div><strong>hardened-vsphere-csi-driver</strong> <span class="tag">v3.8.1-build20261208 &#8594; v3.8.1-build20261211</span></div><div><strong>hardened-csi-node-driver-registrar</strong> <span class="tag">v2.14.0-build20261208 &#8594; v2.14.0-build20261211</span></div><div><strong>hardened-csi-resizer</strong> <span class="tag">v2.0.0-build20261208 &#8594; v2.0.0-build20261211</span></div><div><strong>hardened-livenessprobe</strong> <span class="tag">v2.17.0-build20261208 &#8594; v2.17.0-build20261211</span></div><div>+5 more</div></div></a>
 <a id="scan-20261231-1" class="report-card kind-scheduled" href="scan-20261231-1/index.html" data-search="scan-20261231-1 december 31, 2026 scheduled"><div class="rc-top"><div><div class="rc-name">scan-20261231-1</div><div class="rc-date">December 31, 2026</div></div><span class="rc-arrow">&#8594;</span></div><div class="rc-badges"><span class="badge badge-scheduled">Scheduled</span> <span class="badge badge-clear">clear</span> <span class="badge badge-newer" title="Scanned at a tag newer than the one rancher/rke2 master currently references">9 newer than master pin</span> <span class="rc-meta">37 images · 0 vexed</span></div><div class="rc-version-detail"><div><strong>hardened-multus-dynamic-networks-controller</strong> <span class="tag">v0.3.9-build20261208 &#8594; v0.3.9-build20261215</span></div><div><strong>hardened-cni-plugins</strong> <span class="tag">v1.10.0-build20261209 &#8594; v1.10.0-build20261217</span></div><div><strong>hardened-vsphere-csi-driver</strong> <span class="tag">v3.8.1-build20261208 &#8594; v3.8.1-build20261211</span></div><div><strong>hardened-csi-node-driver-registrar</strong> <span class="tag">v2.14.0-build20261208 &#8594; v2.14.0-build20261211</span></div><div>+5 more</div></div></a>
 <a id="scan-20261230-1" class="report-card kind-scheduled" href="scan-20261230-1/index.html" data-search="scan-20261230-1 december 30, 2026 scheduled"><div class="rc-top"><div><div class="rc-name">scan-20261230-1</div><div class="rc-date">December 30, 2026</div></div><span class="rc-arrow">&#8594;</span></div><div class="rc-badges"><span class="badge badge-scheduled">Scheduled</span> <span class="badge badge-affected">26 affected</span> <span class="badge badge-worst-HIGH">HIGH</span> <span class="badge badge-newer" title="Scanned at a tag newer than the one rancher/rke2 master currently references">12 newer than master pin</span> <span class="rc-meta">37 images · 31 vexed</span></div><div class="rc-version-detail"><div><strong>hardened-flannel</strong> <span class="tag">v0.28.11-build20261209 &#8594; v0.29.0-build20261221</span></div><div><strong>hardened-cni-plugins</strong> <span class="tag">v1.10.0-build20261209 &#8594; v1.10.0-build20261217</span></div><div><strong>hardened-calico</strong> <span class="tag">v3.33.1-build20261209 &#8594; v3.33.1-build20261228</span></div><div><strong>hardened-multus-dynamic-networks-controller</strong> <span class="tag">v0.3.9-build20261208 &#8594; v0.3.9-build20261215</span></div><div>+8 more</div></div></a>
 </div>
 
-<div class="page-footer">Generated 2026-12-31 13:49 UTC · reports rendered by contrib/vexscan-dashboard.py</div>
+<div class="page-footer">Generated 2026-12-31 20:23 UTC · reports rendered by contrib/vexscan-dashboard.py</div>
 </main>
 <script>
 function toggleTheme() {
